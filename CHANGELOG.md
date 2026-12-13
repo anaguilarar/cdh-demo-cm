@@ -6,26 +6,72 @@ Not deployed. Nothing has been pushed to the Hugging Face Space.
 
 | File | What changed |
 |---|---|
-| `app_agent.py` | All bug fixes and UI changes below |
+| `app_agent.py` | All bug fixes and UI changes below; fresh requests read on demand (section below) |
 | `README.md` | `python_version: "3.12"`; datasets `aaguilar90/soilgrids-v2-1km` and `aaguilar90/cdh-demo-cubes` added to the header; "Pre-built cubes" section rewritten for the dataset; `CDH_CUBES_REVISION` row; `CDH_MODEL` default corrected to 3.5 |
 | `requirements.txt` | Every package pinned to the version tested in the `hfspace` env; the two CDH packages pinned to commits |
 | `.gitignore` | `cubes/` added |
 | `scripts/deploy_space.py` | `cubes/*` excluded from the upload |
 | `scripts/prebake_cubes.py` | Docstring: upload to the dataset instead of committing |
 | `CHANGELOG.md` | This file (new) |
+| `README.md` (2026-12-13) | On-demand reads: intro, aggeodata line, `CDH_ON_DEMAND` and `CDH_MIN_SOIL_PIXELS`, sessions and timing sections |
 
 No Playwright in `hfspace` or `requirements.txt` (screenshots use the base env).
 
 ### Pinned commits
 
-- **ag-cube-cm**: `2a34217dd005b67b5f8a46be1c6009acce14d470`
-  (`ag-cube-cm[mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/ag-cube-cm.git@2a34217dd005b67b5f8a46be1c6009acce14d470`)
-- **aggeodata**: `2e7cdb70075da08ee16772e77ef744560ed1d9be`
-  (`aggeodata[download,mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/aggeodata.git@2e7cdb70075da08ee16772e77ef744560ed1d9be`)
+- **ag-cube-cm**: `21ec4817741bc58a9f9e01f4401c36c5d6497638` (since 2026-12-13; was `2a34217`)
+  (`ag-cube-cm[mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/ag-cube-cm.git@21ec4817741bc58a9f9e01f4401c36c5d6497638`)
+- **aggeodata**: `b9c9ee589a516e5c2b22c665aea2f167fb6c3c37` (since 2026-12-13; was `2e7cdb7`)
+  (`aggeodata[download,mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/aggeodata.git@b9c9ee589a516e5c2b22c665aea2f167fb6c3c37`)
 
 Other pins: gradio 6.30.0, matplotlib 3.11.2, folium 0.20.0, branca 0.8.2,
 plotly 7.1.0, numpy 2.5.4, pandas 2.3.3, xarray 2026.9.0, python-dotenv 1.2.4,
 mcp 1.30.0, google-genai 2.31.0. `pip check` clean.
+
+## Fresh requests read on demand (2026-12-13)
+
+Fresh places no longer download and build climate and soil cubes. `acquire_region`
+reads the area's cells straight from the Zarr stores with `aggeodata.points`
+and `run_simulation` simulates them with ag-cube-cm's `run_points` (its
+`on_demand` path). Pre-built places (Nandom, Yoro) keep their cubes.
+
+- **Cells**: every 0.05° cell touching the boundary (ag-cube-cm's `intersects`
+  rule), each with `inside_fraction`, the share of it inside.
+- **Area means weighted** by `inside_fraction` on fresh runs: the tiles, the
+  sowing-date chart and `read_yield` (`mean_kg_ha`, `season_means_kg_ha`).
+  Pixel statistics (min, max, p10, p90, counts) stay per pixel. Results without
+  the fraction (pre-built cubes) are unchanged.
+- **CSV**: an `inside_fraction` column for fresh runs.
+- **Soil**: the 36 SoilGrids 1 km pixels of a cell averaged; fewer than 9 valid
+  is no data (`CDH_MIN_SOIL_PIXELS`).
+- **Kept as before**: the plan gate (session state), the season check and the
+  job budget (now on the weather span and the cell count in a small marker
+  written where the cube paths were), the onset-of-rains default sowing date
+  (on the area rainfall, weighted by the fraction inside), the weather coverage
+  per season, the missing-variable and missing-day refusals, the NetCDF and CSV
+  downloads, the January-sowing slice and the season-fit rule (now also
+  installed on ag-cube-cm's table path).
+- **TAV/AMP** from the whole extracted record (ag-cube-cm's on_demand default);
+  for a request window this is the same weather as the season slice.
+- **Fallback**: `CDH_ON_DEMAND=0`, or a run without a CDS key (NASA POWER
+  radiation has no Zarr store), uses the cube download as before.
+- **Needs** ag-cube-cm `21ec481` and aggeodata `b9c9ee5` (or later), which add
+  `run_points` and `aggeodata.points`; `requirements.txt` pins both. On older
+  commits the app falls back to the cube download. Checked in the `hfspace` env
+  with the pinned commits installed (no clones on the path): `import
+  aggeodata.points` works and a fresh Palmira 2019 request ran on demand (50
+  cells, 17 s to read, 7 s to simulate, only the marker in `shared/`).
+
+Live tests on a local instance (port 7861, Gemini 3.5 Flash Lite):
+
+| Test | Gate (DSSAT before yes) | Result | Before |
+|------|------------------------|--------|--------|
+| Nandom 2020, typed (pre-built) | 0 | 3,529 kg ha⁻¹, 15 pixels | 3,529, 15 |
+| Yoro 2012 beans, chip (pre-built), 4 dates | 0 | 2,609 / 2,663 / 2,806 / 2,757, 96 pixels; best 10 Jun | identical |
+| Palmira 2019, typed (fresh, on demand) | 0 (1 held) | 2,924 kg ha⁻¹ weighted (2,774 unweighted), 50 cells, 16 no yield; sowing 5 Feb (default) | 2,897, 48 pixels, 14 no yield (cube download) |
+
+Palmira: acquisition 25.6 s (was minutes), simulation 9.5 s; only the marker
+was written to the shared folder. No path leaks.
 
 ## Bug fixes
 

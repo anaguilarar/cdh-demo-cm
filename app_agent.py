@@ -26,6 +26,7 @@ import functools
 import importlib
 import inspect
 import json
+import threading
 import logging
 import os
 import re
@@ -982,6 +983,154 @@ SOIL_DEPTHS = ["0-5", "5-15", "15-30", "30-60"]
 # them by linear interpolation; it warns above five, and so do we, by refusing.
 MAX_GAP_DAYS = 5
 
+# Fresh requests read the area's cells straight from the Zarr stores
+# (aggeodata.points) and simulate them with ag-cube-cm's on_demand path: no
+# climate or soil cube is built. Every 0.05 deg cell touching the boundary is
+# kept, weighted by the fraction of it inside. The pre-built places keep their
+# cubes. CDH_ON_DEMAND=0 brings back the cube download for fresh requests.
+ON_DEMAND = os.environ.get("CDH_ON_DEMAND", "1").strip().lower() in ("1", "true", "yes", "on")
+POINTS_SUFFIX = ".ondemand.json"
+#: aggeodata.points's soil threshold: fewer valid 1 km pixels -> no data.
+MIN_SOIL_PIXELS = int(os.environ.get("CDH_MIN_SOIL_PIXELS", "9"))
+_POINTS: dict[str, dict] = {}            # marker path -> cells / weather / soil tables
+_POINTS_LOCK = threading.Lock()
+
+
+def _on_demand_ready() -> bool:
+    """on_demand needs the point reader, run_points, and stores it can read:
+    radiation from AgERA5 (ARCO) — NASA POWER has no Zarr store to slice."""
+    if not ON_DEMAND or CLIMATE_SOURCES.get("rsds") != "agera5":
+        return False
+    try:
+        from aggeodata import points  # noqa: F401
+        from ag_cube_cm.spatial.spatial_cm import SpatialCM
+        return hasattr(SpatialCM, "run_points")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_points(path) -> bool:
+    return str(path or "").endswith(POINTS_SUFFIX)
+
+
+@functools.lru_cache(maxsize=32)
+def _points_marker(path: str) -> dict:
+    return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+
+
+def _extract_points(cc: str, name: str, level: int, start: str, end: str) -> dict:
+    """Cells, daily weather and soil for one admin unit, in memory."""
+    from aggeodata import points as agp
+    grid = agp.grid_from_store("chirps")
+    gdf, col = _admin_table(cc, level)
+    geom = gdf[gdf[col].astype(str) == name]
+    cells = (agp.cells_in_polygon(grid, geom, rule="intersects") if len(geom)
+             else agp.cells_for_admin(grid, cc, name, level, "intersects"))
+    if len(cells) == 0:
+        raise RuntimeError(f"no 0.05 degree cells found in {name}")
+    sources = dict(CLIMATE_SOURCES)
+    end_all, _ = agp.common_end_date(sources)
+    end_eff = min(pd.Timestamp(end).date(), end_all)
+    weather = agp.extract_climate(cells, start, end_eff.isoformat(), sources=sources)
+    soil = agp.extract_soil(cells, SOIL_LAYERS, SOIL_DEPTHS, units="mapped")
+    return {"cells": cells.to_frame()[["cell_id", "lat", "lon", "inside_fraction"]],
+            "weather": weather, "soil": soil, "end": end_eff,
+            "extent": [round(float(v), 4) for v in (cells.lon.min(), cells.lat.min(),
+                                                    cells.lon.max(), cells.lat.max())]}
+
+
+def _points_tables(marker: str) -> dict:
+    """The tables behind a marker: from memory, or read again from the stores
+    (after a restart) with the marker's own request."""
+    with _POINTS_LOCK:
+        hit = _POINTS.get(str(marker))
+    if hit is not None:
+        return hit
+    m = _points_marker(str(marker))
+    tabs = _extract_points(m["country_code"], m["region"], int(m["adm_level"]),
+                           m["start_date"], m["end_date"])
+    with _POINTS_LOCK:
+        _POINTS[str(marker)] = tabs
+    return tabs
+
+
+def _area_daily(tabs: dict) -> "pd.DataFrame":
+    """Area means per day, each cell weighted by its fraction inside."""
+    w = tabs["weather"].merge(tabs["cells"][["cell_id", "inside_fraction"]], on="cell_id")
+    out = {}
+    for v in _WEATHER_VARS:
+        if v not in w:
+            continue
+        ok = w[v].notna()
+        num = (w[v].where(ok, 0.0) * w["inside_fraction"]).groupby(w["date"]).sum()
+        den = w["inside_fraction"].where(ok, 0.0).groupby(w["date"]).sum()
+        out[v] = (num / den).where(den > 0)
+    df = pd.DataFrame(out)
+    df.index = pd.to_datetime(df.index)
+    return df
+
+
+def _acquire_points_sync(country_code, feature_name, adm_level, start_date, end_date):
+    """_acquire_sync for on_demand: the same checks, no cubes.
+
+    Writes only a small marker (the request and what came back) that stands
+    where the cube paths stood, so generate_config, the season check and the
+    plan gate work unchanged; the tables stay in memory."""
+    slug = "".join(c.lower() if c.isalnum() else "_"
+                   for c in (feature_name or country_code)).strip("_")
+    tag = f"{slug}_{adm_level}_{start_date.replace('-', '')}_{end_date.replace('-', '')}"
+    root = SHARED / "on_demand"
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / f"{tag}{POINTS_SUFFIX}"
+
+    _stage("reading climate and soil for the area")
+    tabs = _extract_points(country_code, feature_name, int(adm_level), start_date, end_date)
+    daily = _area_daily(tabs)
+    missing_vars = [v for v in CLIMATE_SOURCES if v not in daily or daily[v].isna().all()]
+    if missing_vars:
+        raise RuntimeError(
+            "the weather is missing " + ", ".join(
+                f"{v} (from {CLIMATE_SOURCES.get(v, '?')})" for v in missing_vars)
+            + ". That source could not be read, so the season cannot be simulated; "
+            "simulating without radiation would report a yield of zero "
+            "everywhere. Tell the user which variable and source failed.")
+    full = pd.date_range(start_date, tabs["end"].isoformat(), freq="D")
+    present = daily.reindex(full).notna().all(axis=1)
+    gaps = [d.strftime("%Y-%m-%d") for d in full[~present.values]]
+    if len(gaps) > MAX_GAP_DAYS:
+        raise RuntimeError(
+            f"the weather is missing {len(gaps)} days ({', '.join(gaps[:5])}"
+            f"{', …' if len(gaps) > 5 else ''}). Filling that many days would invent "
+            "the weather, so the season cannot be simulated. Tell the user the "
+            "weather data for those days could not be read and to try again later; "
+            "do not suggest other causes.")
+    info = {"kind": "aggeodata.points", "tag": tag, "region": feature_name,
+            "country_code": country_code, "adm_level": int(adm_level),
+            "start_date": start_date, "end_date": end_date,
+            "first": start_date, "last": tabs["end"].isoformat(),
+            "extent": tabs["extent"], "n_cells": int(len(tabs["cells"])),
+            "cell_rule": "intersects", "sources": dict(CLIMATE_SOURCES),
+            "missing_days": gaps, "missing_vars": missing_vars}
+    marker.write_text(json.dumps(info), encoding="utf-8")
+    _points_marker.cache_clear()
+    _cube_span.cache_clear()
+    with _POINTS_LOCK:
+        _POINTS[str(marker)] = tabs
+    log.info("acquire %s: on demand, %d cells, weather %s to %s", tag, info["n_cells"],
+             info["first"], info["last"])
+    return {"climate_cube": str(marker), "soil_cube": str(marker),
+            "extent": tabs["extent"], "config": None, "region": feature_name,
+            "country_code": country_code, "start_date": start_date, "end_date": end_date}
+
+
+def _points_inputs(marker: str):
+    """PointInputs for run_points from a marker's tables."""
+    from ag_cube_cm.spatial.spatial_cm import PointInputs
+    tabs = _points_tables(marker)
+    return PointInputs(cells=tabs["cells"], weather=tabs["weather"], soil=tabs["soil"],
+                       end_date=tabs["end"], cell_rule="intersects",
+                       min_soil_pixels=MIN_SOIL_PIXELS, batch=True)
+
 
 def _missing_days(cube_path) -> list[str]:
     """Days absent from inside a weather cube's own date range.
@@ -993,6 +1142,8 @@ def _missing_days(cube_path) -> list[str]:
     is made-up weather rather than a failed run. The ends are the data's own:
     a source that has not published the last days yet is not a gap."""
     import xarray as xr
+    if _is_points(cube_path):
+        return list(_points_marker(str(cube_path)).get("missing_days", []))
     p = pathlib.Path(str(cube_path))
     try:
         ds = xr.open_zarr(p) if p.suffix == ".zarr" or p.is_dir() else xr.open_dataset(p)
@@ -1014,6 +1165,8 @@ def _missing_climate_vars(cube_path) -> list[str]:
     while the others succeed, and a cube without it still looks complete.
     """
     import xarray as xr
+    if _is_points(cube_path):
+        return list(_points_marker(str(cube_path)).get("missing_vars", []))
     p = pathlib.Path(str(cube_path))
     try:
         ds = xr.open_zarr(p) if p.suffix == ".zarr" or p.is_dir() else xr.open_dataset(p)
@@ -1105,6 +1258,14 @@ def _install_season_slice() -> None:
 
     spatial_cm._slice_season = _slice
 
+    if hasattr(spatial_cm, "_season_rows"):
+        def _rows(w_full, year, pdate):
+            start_yr = min(year, (pdate - dt.timedelta(days=SIM_LEAD_DAYS)).year)
+            harvest_yr = (pdate + dt.timedelta(days=span)).year
+            return w_full[w_full["date"].dt.year.isin(range(start_yr, harvest_yr + 1))]
+
+        spatial_cm._season_rows = _rows
+
 
 def _fitting_seasons(base_pdate, n_windows: int, step_days: int, crop: str,
                      first, last) -> list[int]:
@@ -1161,6 +1322,23 @@ def _install_season_years() -> None:
 
     spatial_cm.SpatialCM._simulation_years = _simulation_years
 
+    def _simulation_years_to(self, first, last):
+        mgmt = self.config.MANAGEMENT
+        keep = _fitting_seasons(mgmt.planting_date, mgmt.n_planting_windows,
+                                mgmt.planting_window_days, str(self.config.CROP.name),
+                                first, last)
+        if not keep:
+            raise RuntimeError(
+                f"no season fits inside the weather data ({pd.Timestamp(first):%Y-%m-%d} to "
+                f"{pd.Timestamp(last):%Y-%m-%d}) for sowing on {mgmt.planting_date} plus "
+                f"{_maturity_days(str(self.config.CROP.name))} days to maturity")
+        log.info("seasons to simulate: %s (weather %s to %s)", keep,
+                 f"{pd.Timestamp(first):%Y-%m-%d}", f"{pd.Timestamp(last):%Y-%m-%d}")
+        return keep
+
+    if hasattr(spatial_cm.SpatialCM, "_simulation_years_to"):
+        spatial_cm.SpatialCM._simulation_years_to = _simulation_years_to
+
 
 for _install in (_install_regular_sampling, _install_season_slice, _install_season_years):
     try:
@@ -1172,6 +1350,9 @@ for _install in (_install_regular_sampling, _install_season_slice, _install_seas
 def _cube_extent(cube_path) -> tuple[int, int]:
     """(calendar years, grid cells) of a weather cube; (1, 0) if unreadable."""
     import xarray as xr
+    if _is_points(cube_path):
+        m = _points_marker(str(cube_path))
+        return (max(1, int(m["last"][:4]) - int(m["first"][:4]) + 1), int(m["n_cells"]))
     p = pathlib.Path(str(cube_path))
     try:
         ds = xr.open_zarr(p) if p.suffix == ".zarr" or p.is_dir() else xr.open_dataset(p)
@@ -1352,6 +1533,9 @@ def _slug(text: str) -> str:
 def _cube_span(path: str) -> tuple[str, str, list[float]]:
     """First and last day of a climate cube, and its extent."""
     import xarray as xr
+    if _is_points(path):
+        m = _points_marker(str(path))
+        return m["first"], m["last"], list(m["extent"])
     opener = xr.open_zarr if str(path).rstrip("/\\").endswith(".zarr") else xr.open_dataset
     with opener(path) as ds:
         t = pd.to_datetime(ds["time"].values)
@@ -1576,6 +1760,8 @@ def _onset_from_pr(pr: "pd.Series", anchor: dt.date) -> dt.date | None:
 
 def _area_rainfall(cube_path: str) -> "pd.Series":
     import xarray as xr
+    if _is_points(cube_path):
+        return _area_daily(_points_tables(str(cube_path)))["pr"]
     opener = xr.open_zarr if str(cube_path).rstrip("/\\").endswith(".zarr") else xr.open_dataset
     with opener(cube_path) as ds:
         pr = ds["pr"]
@@ -1669,7 +1855,8 @@ async def _local_acquire_region(sess: Session, country_code: str = "", feature_n
             climate, soil, source = pre["weather"], pre["soil"], PREBAKED_LABEL
             w_first, w_last = pre["first"], pre["last"]
         else:
-            res = _acquire_sync(cc, name, level, start.isoformat(), end.isoformat())
+            acquire = _acquire_points_sync if _on_demand_ready() else _acquire_sync
+            res = acquire(cc, name, level, start.isoformat(), end.isoformat())
             climate, soil, source = res["climate_cube"], res["soil_cube"], "fresh download"
             w_first, w_last, _ = _cube_span(str(climate))
 
@@ -1931,8 +2118,18 @@ async def _local_run_simulation(sess: Session, config_path: str, max_pixels=None
         # what is reported as one year's yield.
         if getattr(cfg.GENERAL_INFO, "number_years", None) is None:
             cfg.GENERAL_INFO.number_years = 1
-        with SpatialCM(cfg) as cm:
-            summary = cm.run(max_pixels=pixels).summary()
+        if _is_points(sp.weather_path):
+            # on_demand: the area's cells, read from the stores, one batched
+            # DSSAT run per cell; TAV/AMP from the full record (ag-cube-cm's
+            # on_demand default). Writes the NetCDF and a per-cell CSV only.
+            if hasattr(cfg.GENERAL_INFO, "tav_amp_from"):
+                cfg.GENERAL_INFO.tav_amp_from = "record"
+            inputs = _points_inputs(str(sp.weather_path))
+            with SpatialCM(cfg) as cm:
+                summary = cm.run_points(inputs, max_pixels=pixels).summary()
+        else:
+            with SpatialCM(cfg) as cm:
+                summary = cm.run(max_pixels=pixels).summary()
         if note:
             summary["note"] = note
         out = summary.get("output_path")
@@ -2028,17 +2225,22 @@ def _season_coverage(weather_path: str, base_pdate, n_windows: int, step_days: i
     from ag_cube_cm.spatial.spatial_cm import _shift_year
     opener = xr.open_zarr if str(weather_path).rstrip("/\\").endswith(".zarr") else xr.open_dataset
     days = _maturity_days(crop)
-    with opener(weather_path) as ds:
-        tdim = "time" if "time" in ds.dims else "date"
-        sp = [d for d in ds[_WEATHER_VARS[0]].dims if d != tdim]
-        ok = None
-        for v in _WEATHER_VARS:
-            if v not in ds:
-                continue
-            m = np.isfinite(ds[v].mean(sp, skipna=True).values)
-            ok = m if ok is None else (ok & m)
-        t = pd.to_datetime(ds[tdim].values)
-    have = set(t[ok].normalize()) if ok is not None else set()
+    if _is_points(weather_path):
+        daily = _area_daily(_points_tables(str(weather_path)))
+        ok = daily[[v for v in _WEATHER_VARS if v in daily]].notna().all(axis=1)
+        have = set(daily.index[ok.values].normalize())
+    else:
+        with opener(weather_path) as ds:
+            tdim = "time" if "time" in ds.dims else "date"
+            sp = [d for d in ds[_WEATHER_VARS[0]].dims if d != tdim]
+            ok = None
+            for v in _WEATHER_VARS:
+                if v not in ds:
+                    continue
+                m = np.isfinite(ds[v].mean(sp, skipna=True).values)
+                ok = m if ok is None else (ok & m)
+            t = pd.to_datetime(ds[tdim].values)
+        have = set(t[ok].normalize()) if ok is not None else set()
     out = {}
     for yr in years:
         first = pd.Timestamp(_shift_year(base_pdate, int(yr)))
@@ -2102,6 +2304,11 @@ def _window_stats_read(path: str) -> dict:
     import xarray as xr
     with xr.open_dataset(path) as ds:
         da = ds["HWAM"]
+        # on_demand results carry each cell's fraction inside the boundary:
+        # area means weight by it (ag-cube-cm's district rule); pixel
+        # statistics (min, max, percentiles, counts) stay per pixel.
+        wgrid = (ds["inside_fraction"].transpose(*[d for d in da.dims if d in ("y", "x")])
+                 .values.astype(float) if "inside_fraction" in ds else None)
         dates = ([str(d)[:10] for d in np.atleast_1d(ds.planting_date.values)]
                  if "planting_date" in ds.coords else [])
         keep, dropped, failed = _real_seasons(da, ds.attrs)
@@ -2127,7 +2334,14 @@ def _window_stats_read(path: str) -> dict:
             # Area mean per season: the spread a sowing-date decision rests
             # on. The pixel min/max is a different question — one cold hilltop
             # failing in one year pulls it to zero for every window.
-            per_season = ([float(np.nanmean(s)) for s in v if np.isfinite(s).any()]
+            def _amean(a):
+                ok = np.isfinite(a)
+                if wgrid is None:
+                    return float(a[ok].mean())
+                w = np.broadcast_to(wgrid, a.shape)[ok]
+                return float((a[ok] * w).sum() / w.sum()) if w.sum() > 0 else float(a[ok].mean())
+
+            per_season = ([_amean(s) for s in v if np.isfinite(s).any()]
                           if n_yr > 1 else [])
             windows.append({
                 "window": i + 1,
@@ -2135,7 +2349,7 @@ def _window_stats_read(path: str) -> dict:
                 # Full precision here; every display rounds once, to whole kg.
                 # Rounding to 0.1 first turned 2,663.49 into 2,663.5 and then
                 # into 2,664 on the tile and in read_yield (CSV: 2,663).
-                "mean_kg_ha": float(fin.mean()),
+                "mean_kg_ha": _amean(v),
                 "min_kg_ha": float(fin.min()),
                 "max_kg_ha": float(fin.max()),
                 "p10_kg_ha": float(np.percentile(fin, 10)),
@@ -2159,6 +2373,9 @@ def _window_stats_read(path: str) -> dict:
         attrs["seasons"] = kept_years
     out = {"file": pathlib.Path(path).name, "n_seasons": n_yr, **attrs,
            "windows": windows, "best_window": best}
+    if wgrid is not None:
+        out["mean_weighting"] = ("area mean: each cell weighted by the fraction of it "
+                                 "inside the boundary")
     notes = []
     if dropped:
         out["seasons_left_out"] = dropped
@@ -4167,6 +4384,9 @@ def _csv_of(path: str) -> pathlib.Path | None:
         # Window labels are coordinate values, not positions; dates go by position.
         pos = ({v: k for k, v in enumerate(np.atleast_1d(ds["planting_window"].values))}
                if "planting_window" in ds.coords else None)
+        frac = (ds["inside_fraction"].to_dataframe().reset_index()
+                .rename(columns={ydim: "lat", xdim: "lon"})[["lat", "lon", "inside_fraction"]]
+                if "inside_fraction" in ds else None)
     df = df.rename(columns={ydim: "lat", xdim: "lon"})
     df = df[np.isfinite(df["yield_kg_ha"])]
     cols = ["lat", "lon"]
@@ -4185,7 +4405,12 @@ def _csv_of(path: str) -> pathlib.Path | None:
         if extra in df.columns:
             cols.append(extra)
     df["pixel"] = df.groupby(["lat", "lon"], sort=True).ngroup() + 1
-    df = df[["pixel", *cols, "yield_kg_ha"]].sort_values(["pixel", *cols[2:]])
+    tail = ["yield_kg_ha"]
+    if frac is not None:
+        # Share of the cell inside the boundary: the weight of the area means.
+        df = df.merge(frac, on=["lat", "lon"], how="left")
+        tail.append("inside_fraction")
+    df = df[["pixel", *cols, *tail]].sort_values(["pixel", *cols[2:]])
     tmp = out.with_suffix(".csv.part")
     df.to_csv(tmp, index=False, float_format="%.6g")
     tmp.replace(out)

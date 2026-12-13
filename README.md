@@ -20,17 +20,18 @@ datasets:
 # Crop Yield Explorer
 
 Ask for a crop, a place and a season in plain language. An agent finds the
-area, fetches climate and soil, builds datacubes, and runs the DSSAT crop model
-pixel by pixel. The page shows a yield map with a value on every pixel, a chart
+area, reads climate and soil for its 0.05° cells straight from the Hub's Zarr
+stores (pre-built places use shipped datacubes), and runs the DSSAT crop model
+cell by cell. The page shows a yield map with a value on every pixel, a chart
 of yield by sowing date, and — when you ask for several nitrogen rates — the
 nitrogen response curve.
 
 Two packages do the work:
 
 * [aggeodata](https://github.com/CGIAR-Climate-Data-Hub/aggeodata) — climate and
-  soil acquisition. Precipitation and temperature are read from analysis-ready
-  Zarr datacubes on the Hub, so a season is a handful of indexed reads rather
-  than hundreds of per-day downloads.
+  soil acquisition. Its point reader (`aggeodata.points`) reads an area's cells
+  from analysis-ready Zarr stores — CHIRPS v3, CHIRTS-ERA5 and SoilGrids on the
+  Hub, AgERA5 at ECMWF — in a handful of indexed reads, and writes no cubes.
 * [ag-cube-cm](https://github.com/CGIAR-Climate-Data-Hub/ag-cube-cm) — the crop
   model. Bundles the DSSAT binary; no separate install.
 
@@ -76,6 +77,8 @@ Optional, all with working defaults:
 | `CDH_NCORES` | `2` | Matches CPU Basic |
 | `CDH_SESSION_TTL` | `21600` | Seconds before an idle session's files are removed |
 | `CDH_CUBES_REVISION` | pinned commit | Commit of `aaguilar90/cdh-demo-cubes` to download the pre-built cubes from |
+| `CDH_ON_DEMAND` | `1` | Fresh places are read on demand (no cubes). `0` brings back the cube download. Needs AgERA5 radiation (a CDS key); with NASA POWER the cube download is used |
+| `CDH_MIN_SOIL_PIXELS` | `9` | A cell whose soil rests on fewer of its 36 SoilGrids 1 km pixels is left out (no data) |
 
 Because `CDH_SKILL_URL` tracks `main` by default, edits to the published skill
 reach the Space on its next restart. Pin it when the demo needs to be
@@ -86,9 +89,14 @@ reproducible.
 Every browser tab gets its own folder under the work tree. Result files,
 configs and the yield map are scoped to that session: two people using the
 Space at once never see each other's runs, and the sessions folder is wiped on
-every start, so a redeploy never shows a previous visitor's files. Acquired
-cubes are shared and cached by region and season, so a second request for the
-same district is instant whoever makes it.
+every start, so a redeploy never shows a previous visitor's files. A fresh
+place's cells are read once per request into memory; only a small marker
+(the request and the weather span) is written, under `shared/on_demand/`.
+
+A fresh run keeps every 0.05° cell that touches the boundary. The page's area
+means weight each cell by the share of it inside the boundary
+(`inside_fraction`, also a column of the CSV); a cell's own yield is never
+scaled.
 
 Each result file carries the crop, cultivar, nitrogen rate, sowing date and
 seasons it was produced with, written as NetCDF attributes. That is what lets
@@ -158,19 +166,16 @@ secrets above in the Space settings afterwards.
 
 ## Running within the free tier
 
-CPU Basic gives 2 vCPU and 16 GB RAM. Memory is never the constraint — **data
-acquisition is**. On a district, one season:
+CPU Basic gives 2 vCPU and 16 GB RAM. Memory is never the constraint. On a
+district, one season (Palmira 2019, measured locally):
 
-| Stage | Cold | Cached |
-|-------|------|--------|
-| Climate download + datacube | ~3 min | 0 s |
-| SoilGrids download + datacube | ~3 min | 0 s |
-| DSSAT, 60 simulations | ~6 s | ~6 s |
+| Stage | On demand | Cube download (`CDH_ON_DEMAND=0`) |
+|-------|-----------|-----------------------------------|
+| Climate + soil | ~25 s (cells read from the stores) | ~3 + ~3 min (download and build cubes) |
+| DSSAT, 50 cells | ~10 s | ~6 s |
 
-The crop model is the cheap part. Cubes are therefore cached by region and
-season; the first run on a new area takes several minutes, every run after it
-on the same area returns in seconds. The cache lives on the Space's ephemeral
-disk and is lost when the Space sleeps.
+ag-cube-cm runs each cell's sowing dates and seasons as one DSSAT run, so the
+crop model stays cheap as the windows and seasons grow.
 
 ## Reading the output
 

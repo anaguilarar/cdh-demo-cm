@@ -4,11 +4,11 @@
 # Crop model + spatial orchestration. Bundles the DSSAT binary as package data,
 # so no separate DSSAT install is needed. Pinned to a commit, not HEAD, so a new
 # push to the package cannot change a rebuilt Space without a change here.
-ag-cube-cm[mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/ag-cube-cm.git@2a34217dd005b67b5f8a46be1c6009acce14d470
+ag-cube-cm[mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/ag-cube-cm.git@21ec4817741bc58a9f9e01f4401c36c5d6497638
 
 # Data acquisition. The [download] extra brings zarr/fsspec/aiohttp/dask, which
 # are what make the Hub-hosted CHIRPS and CHIRTS datacubes readable.
-aggeodata[download,mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/aggeodata.git@2e7cdb70075da08ee16772e77ef744560ed1d9be
+aggeodata[download,mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/aggeodata.git@b9c9ee589a516e5c2b22c665aea2f167fb6c3c37
 
 # Must match sdk_version in README.md.
 gradio==6.30.0
