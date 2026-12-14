@@ -2,6 +2,17 @@
 
 Not deployed. Nothing has been pushed to the Hugging Face Space.
 
+## 2026-12-14 — N rates in one run, area quality gate, time limit, cross-year sowing
+
+| Change | Where |
+|---|---|
+| Nitrogen comparisons are ONE config (`generate_config(fertilizer_n_rates=[0, 60, 120])`) and ONE run. Fresh areas: the rates are treatments of ag-cube-cm's batched run (`n_rates`), split into one file per rate for the map, tiles and nitrogen chart. Pre-built cubes: ag-cube-cm's cube path has no N factor, so the rates run one after another inside the same call | `_local_run_simulation`, `_split_rates`, prompt |
+| Quality gate over the area's cells only: ag-cube-cm's district gate for fresh areas; for pre-built cubes the area is where the (clipped) weather cube has data. In run_simulation's and read_yield's answers | `_quality_gate_nc`, `_area_mask`, `_register_run` |
+| Time limit from ag-cube-cm's cost estimate at `CDH_NCORES` (2): above `CDH_MAX_RUN_SECONDS` (default 60 % of the 300 s tool timeout = 180 s, room for the estimate's ±30 %) nothing runs; generate_config's answer carries a TIME CHECK with cheaper designs (fewer sowing dates, one season, a sample of the area), which the plan states in one line. Replaces the 1,200-job budget and the silent pixel cap | `_run_cost`, `_cost_plan`, `_cost_text`, prompt, README |
+| Cross-year sowing windows: seasons and weather coverage use ag-cube-cm's `_window_date` (a window past 31 December stays in the next year); the page's own January slice patch is retired when ag-cube-cm slices from the simulation start | `_window_date`, `_fitting_seasons`, `_season_coverage`, `_install_season_slice` |
+| Records files (`*_records.csv/.json`) are not listed in Downloads: they duplicate the yield CSV | `_artifacts` |
+| The boundary of fresh areas carries the pinned geoBoundaries release into the result | `_extract_points`, `_points_inputs` |
+
 ## Changed files
 
 | File | What changed |
@@ -19,10 +30,10 @@ No Playwright in `hfspace` or `requirements.txt` (screenshots use the base env).
 
 ### Pinned commits
 
-- **ag-cube-cm**: `21ec4817741bc58a9f9e01f4401c36c5d6497638` (since 2026-12-13; was `2a34217`)
-  (`ag-cube-cm[mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/ag-cube-cm.git@21ec4817741bc58a9f9e01f4401c36c5d6497638`)
-- **aggeodata**: `b9c9ee589a516e5c2b22c665aea2f167fb6c3c37` (since 2026-12-13; was `2e7cdb7`)
-  (`aggeodata[download,mcp] @ git+https://github.com/CGIAR-Climate-Data-Hub/aggeodata.git@b9c9ee589a516e5c2b22c665aea2f167fb6c3c37`)
+- **ag-cube-cm**: `04b795f07b6657400b24fb7ac3af6f2f55dd367b` (since 2026-12-14; was `21ec481`)
+- **aggeodata**: `ac484d2632c32d636b4ea8060a658847765a9455` (since 2026-12-14; was `b9c9ee5`)
+- Bump both again to the commits that add the pinned geoBoundaries release and
+  `generate_config(fertilizer_n_rates=...)`: the live tests ran on those working trees.
 
 Other pins: gradio 6.30.0, matplotlib 3.11.2, folium 0.20.0, branca 0.8.2,
 plotly 7.1.0, numpy 2.5.4, pandas 2.3.3, xarray 2026.9.0, python-dotenv 1.2.4,

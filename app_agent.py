@@ -86,6 +86,10 @@ MAX_STEPS = int(os.environ.get("CDH_MAX_STEPS", "30"))
 # "running x..." indefinitely and nothing says why. DSSAT over a district is well
 # under a minute, so anything past this is wrong rather than slow.
 TOOL_TIMEOUT = float(os.environ.get("CDH_TOOL_TIMEOUT", "300"))
+#: The estimate is good to about +-30 % (ag-cube-cm's cost model): the default
+#: run limit leaves that much room under the tool timeout. A 4:59 estimate
+#: against a 5:00 timeout was cut off live.
+RUN_LIMIT_SHARE = 0.6
 # Acquisition is minutes by nature — boundary lookup, four climate variables,
 # then one WCS request per soil layer and depth. Espinal 2020 measured ~3.5 min,
 # so the 300 s that suits every other tool would abandon a run that was working.
@@ -158,15 +162,17 @@ def _fetch_cubes() -> bool:
 
 CUBES_READY = _fetch_cubes()
 
-# Jobs = pixels x planting windows x seasons. DSSAT runs roughly ten a second
-# on two cores, so this is about two minutes of simulation — the limit that
-# matters is patience, not memory. Sixty was too tight to ask a planting-date
-# question at all: ten dates over five seasons is five hundred jobs before a
-# single pixel is chosen.
-MAX_SIMULATIONS = int(os.environ.get("CDH_MAX_SIMULATIONS", "1200"))
+# The longest simulation a request may start, in seconds, from ag-cube-cm's
+# cost estimate at this machine's cores (NCORES). Above it the run is refused
+# and the plan offers a cheaper design (fewer sowing dates, one season, a
+# sample of the area) instead: the limit that matters is the visitor's
+# patience, not memory.
+MAX_RUN_SECONDS = int(os.environ.get("CDH_MAX_RUN_SECONDS", "0")) or None
 # How often to look for a finished run. Long enough to be invisible in cost,
 # short enough that the result appears while the user is still reading the
 # reply that announced it.
+if MAX_RUN_SECONDS is None:
+    MAX_RUN_SECONDS = int(TOOL_TIMEOUT * RUN_LIMIT_SHARE)
 POLL_SECONDS = float(os.environ.get("CDH_POLL_SECONDS", "4"))
 NCORES = int(os.environ.get("CDH_NCORES", "2"))
 SEP = "__"
@@ -263,7 +269,20 @@ def load_skill() -> str:
     return (NL * 2).join(parts)
 
 
-SKILL_TEXT = load_skill()
+def _skill_for_page(text: str) -> str:
+    """The skill as this page uses it: its space-in-path warning is left out.
+
+    The page sets DSSAT's working folder itself, without spaces; with the
+    warning in the prompt the model announced spaces that do not exist."""
+    import re as _re
+    out = _re.sub(r"(?ms)^#{2,4} Paths with spaces.*?(?=^#{1,4} |^---)", "", text)
+    out = _re.sub(r"(?ms)^#{2,4} Windows OneDrive path warning.*?(?=^#{1,4} |^---)", "", out)
+    out = out.replace("but still say the space-in-path warning first", "")
+    out = out.replace("- Space-in-path warning and the plan", "- The plan")
+    return out
+
+
+SKILL_TEXT = _skill_for_page(load_skill())
 
 
 # --------------------------------------------------------------------------
@@ -468,8 +487,7 @@ THE FLOW (the page fixes the area, the weather and the sowing date)
 4. `crop{SEP}read_yield`, and answer.
 
 - Simulate the place the user named, at the level they named it ("Huila" is
-  the department, not Neiva). A large region is fine: the run spreads its
-  pixels over the whole area as an even sample; say so in the plan.
+  the department, not Neiva).
 - If a tool returns an ERROR, say which step failed and stop.
 
 DATES
@@ -513,26 +531,30 @@ PLAN, CONFIRM, THEN RUN
 
 THIS MACHINE IS SMALL
 
-- {NCORES} CPU cores. Keep runs under {MAX_SIMULATIONS} jobs, where jobs =
-  pixels x planting windows x seasons. Roughly ten jobs a second, so
-  {MAX_SIMULATIONS} is a few minutes. Pass `max_pixels` to `crop{SEP}run_simulation`
-  to stay inside it.
-- Spend the budget on whatever the question is about. "Which planting date is
-  best over five years" is a question about dates, not places: ten dates x five
-  seasons x a dozen pixels answers it, and those pixels are a sample of the
-  region rather than the point of the run. "Where is yield highest" is the other
-  way round — many pixels, one date. Cap pixels, never seasons, because dropping
-  a season silently changes what the average means.
+- {NCORES} CPU cores and a time limit of {MAX_RUN_SECONDS // 60} minutes per run.
+  The answer of generate_config carries a TIME CHECK: the estimate from
+  ag-cube-cm's cost model and, when it is over the limit, cheaper designs that
+  fit (fewer sowing dates, one season, or a sample of the area via
+  `max_pixels`). When it is over the limit, state the estimate and the cheaper
+  options in ONE line of the plan and ask which one to run — even when the user
+  has already said yes. run_simulation refuses a run over the limit.
+- Spend the time on whatever the question is about. "Which planting date is
+  best over five years" is a question about dates, not places: a sample of the
+  area answers it. "Where is yield highest" is the other way round — every
+  cell, one date. Prefer sampling cells over dropping seasons; if you drop a
+  season, say that the average then covers fewer years.
 - People ask decisions, not runs. Turn the question into the run that answers it:
   "when is the best time to sow", "which sowing date" -> a sowing-date
   comparison (one run, several windows, below); "how much nitrogen", "is
-  fertiliser worth it" -> a nitrogen comparison (one run per rate; 0, 60 and
-  120 kg N ha⁻¹ if they give no rates); "what yield can I expect", "how much
+  fertiliser worth it" -> a nitrogen comparison (ONE run, the rates as
+  treatments; 0, 60 and 120 kg N ha⁻¹ if they give no rates); "what yield can I expect", "how much
   will I harvest" -> one run, one sowing date. If they give no year or dates,
   propose them in the plan, say they are your choice, and ask.
-- Comparing nitrogen rates means one config and one run per rate, each with its
-  own `fertilizer_n_kg_ha` and its own output file. The page draws the response
-  curve from those files once they all exist, so run every rate before reporting.
+- Comparing nitrogen rates means ONE config and ONE run: pass all the rates as
+  `fertilizer_n_rates` (e.g. [0, 60, 120]) to `crop{SEP}generate_config`, not
+  `fertilizer_n_kg_ha`, and call run_simulation once. The page writes one result
+  file per rate and draws the response curve from them; read_yield (no path)
+  compares them.
 - Comparing sowing dates is the opposite: ONE config and ONE run. Set
   `planting_date` to the first date, `n_planting_windows` to the number of
   dates and `planting_window_days` to the gap between them — four dates two
@@ -551,6 +573,9 @@ HOW TO TALK TO THEM
   "session workspace". Paths are for tool arguments only. The page manages
   the session workspace: never ask the user to create, check or choose a
   folder, and leave working paths out of the plan.
+- The skill's space-in-path warning does not apply on this page: the page sets
+  DSSAT's working folder itself and it has no spaces. Never write a note about
+  spaces, working paths or working folders in a plan or a reply.
 - Never write a tool name, a parameter name or an internal value (a mode such
   as `with_cubes`, a variable such as `HWAM`) to the user. Say what it means:
   "using the pre-built data cubes", "grain yield". The page already shows each
@@ -573,7 +598,10 @@ HOW TO TALK TO THEM
   kg ha⁻¹ with none." / "In <season>, maize in <place> averaged <mean> kg ha⁻¹."
   Then the details: yields
   in kg ha⁻¹, the place and the season, and which planting window did best when
-  there is more than one. Give the pixel count as `pixels` from read_yield.
+  there is more than one. read_yield and run_simulation give a `quality_gate`
+  counted over the cells inside the area: say it passed, or, if it failed,
+  show which check failed, do not report the yields as an answer, and propose
+  a fix. Give the pixel count as `pixels` from read_yield.
   If `pixels_no_yield` is above 0, say so: "14 of 48 pixels gave no yield,
   possibly too cold, steep or dry there" (they are greyed out on the map and
   included in the mean). If read_yield lists `seasons_left_out`, say which
@@ -1033,8 +1061,16 @@ def _extract_points(cc: str, name: str, level: int, start: str, end: str) -> dic
     end_eff = min(pd.Timestamp(end).date(), end_all)
     weather = agp.extract_climate(cells, start, end_eff.isoformat(), sources=sources)
     soil = agp.extract_soil(cells, SOIL_LAYERS, SOIL_DEPTHS, units="mapped")
+    try:
+        from aggeodata.ingestion.boundaries import boundary_source
+        src = boundary_source(cc, int(level))
+        boundary = {"source": "geoBoundaries gbOpen", "release": src["release"],
+                    "url": src["url"], "country_code": cc.upper(), "adm_level": int(level),
+                    "feature": name}
+    except Exception:  # noqa: BLE001 — an older aggeodata has no pinned release
+        boundary = None
     return {"cells": cells.to_frame()[["cell_id", "lat", "lon", "inside_fraction"]],
-            "weather": weather, "soil": soil, "end": end_eff,
+            "weather": weather, "soil": soil, "end": end_eff, "boundary": boundary,
             "extent": [round(float(v), 4) for v in (cells.lon.min(), cells.lat.min(),
                                                     cells.lon.max(), cells.lat.max())]}
 
@@ -1127,9 +1163,11 @@ def _points_inputs(marker: str):
     """PointInputs for run_points from a marker's tables."""
     from ag_cube_cm.spatial.spatial_cm import PointInputs
     tabs = _points_tables(marker)
+    extra = ({"boundary": tabs.get("boundary")}
+             if "boundary" in getattr(PointInputs, "__dataclass_fields__", {}) else {})
     return PointInputs(cells=tabs["cells"], weather=tabs["weather"], soil=tabs["soil"],
                        end_date=tabs["end"], cell_rule="intersects",
-                       min_soil_pixels=MIN_SOIL_PIXELS, batch=True)
+                       min_soil_pixels=MIN_SOIL_PIXELS, batch=True, **extra)
 
 
 def _missing_days(cube_path) -> list[str]:
@@ -1247,6 +1285,8 @@ def _install_season_slice() -> None:
     """
     import pandas as pd
     from ag_cube_cm.spatial import spatial_cm
+    if hasattr(spatial_cm, "_season_calendar_years"):
+        return                  # ag-cube-cm slices from the simulation start itself
     span = getattr(spatial_cm, "_SEASON_SLICE_DAYS", 250)
 
     def _slice(ds, time_dim, year, pdate):
@@ -1267,20 +1307,29 @@ def _install_season_slice() -> None:
         spatial_cm._season_rows = _rows
 
 
+def _window_date(window_pdate, base_pdate, yr: int):
+    """A window's sowing date in the season named *yr*, as SpatialCM builds its
+    jobs: a window past 31 December stays in the next calendar year (ag-cube-cm
+    >= Phase 4; older releases moved it back into the season's year)."""
+    from ag_cube_cm.spatial import spatial_cm
+    if hasattr(spatial_cm, "_window_date"):
+        return spatial_cm._window_date(window_pdate, base_pdate, int(yr))
+    return spatial_cm._shift_year(window_pdate, int(yr))
+
+
 def _fitting_seasons(base_pdate, n_windows: int, step_days: int, crop: str,
                      first, last) -> list[int]:
     """Seasons whose every simulation, from its start (SIM_LEAD_DAYS before
     sowing) to maturity, lies inside the weather record [first, last]. Dates
-    are built as SpatialCM builds its jobs: each window's date moved to the
-    season's year."""
-    from ag_cube_cm.spatial.spatial_cm import _shift_year
+    are built as SpatialCM builds its jobs (_window_date)."""
     first, last = pd.Timestamp(first), pd.Timestamp(last)
     days = _maturity_days(crop)
     keep = []
     for yr in range(first.year, last.year + 1):
         ok = True
         for w in range(max(1, int(n_windows or 1))):
-            p = pd.Timestamp(_shift_year(base_pdate + dt.timedelta(days=w * int(step_days or 0)), yr))
+            p = pd.Timestamp(_window_date(
+                base_pdate + dt.timedelta(days=w * int(step_days or 0)), base_pdate, yr))
             if (p - pd.Timedelta(SIM_LEAD_DAYS, unit="D") < first
                     or p + pd.Timedelta(days, unit="D") > last):
                 ok = False
@@ -2047,6 +2096,129 @@ def _season_fit_text(fit: dict) -> str:
             f"fit (or the download), and ask the user before running.")
 
 
+def _run_cost(n_cells: int, base_pdate, n_windows: int, step_days: int, seasons: int,
+              n_rates: int = 1, batched: bool = True) -> dict:
+    """Jobs, DSSAT runs and the simulation time ag-cube-cm's cost model gives
+    at this machine's NCORES (the data is already read when a run starts)."""
+    from ag_cube_cm.on_demand import COST_MODEL, _speedup
+    from ag_cube_cm.spatial.spatial_cm import batch_runs_per_cell
+    windows = [base_pdate + dt.timedelta(days=k * int(step_days or 0))
+               for k in range(max(1, int(n_windows or 1)))]
+    years = list(range(2001, 2001 + max(1, int(seasons))))
+    treat = len(windows) * max(1, n_rates) * len(years)
+    runs_cell = batch_runs_per_cell(windows, years, max(1, n_rates)) if batched else treat
+    per_run = COST_MODEL["run_base_s"] + COST_MODEL["run_per_treatment_s"] * treat / runs_cell
+    sec = n_cells * runs_cell * per_run / _speedup(NCORES)
+    return {"jobs": int(n_cells * treat), "dssat_runs": int(n_cells * runs_cell),
+            "seconds": float(sec)}
+
+
+@functools.lru_cache(maxsize=32)
+def _area_cells_cached(weather_path: str, feature: str, adm_level: int, cc: str,
+                       mtime: float, cfg_path: str) -> int | None:
+    from ag_cube_cm.config.loader import load_config
+    from ag_cube_cm.spatial.spatial_cm import SpatialCM
+    try:
+        with SpatialCM(load_config(cfg_path)) as cm:
+            w, s_ = cm._open_cubes()
+            w, _ = cm._apply_roi(w, s_, None, None)
+            var = next(v for v in _WEATHER_VARS if v in w)
+            tdim = "time" if "time" in w[var].dims else "date"
+            return int(np.isfinite(w[var].isel({tdim: slice(0, 31)})).any(tdim).sum())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("cells inside the area: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+def _area_cells(cfg, cfg_path: str | None) -> int:
+    """Cells the run will simulate: a pre-built cube is a rectangle clipped to
+    the district at run time, so count the cells inside that clip (the cells
+    the quality gate counts); a fresh area's marker has its own count."""
+    sp = cfg.SPATIAL_INFO
+    _, grid_cells = _cube_extent(sp.weather_path)
+    if _is_points(sp.weather_path) or not sp.feature or not cfg_path:
+        return grid_cells
+    try:
+        mtime = pathlib.Path(str(sp.weather_path)).stat().st_mtime
+    except OSError:
+        return grid_cells
+    n = _area_cells_cached(str(sp.weather_path), str(sp.feature), int(sp.adm_level or 0),
+                           str(cfg.GENERAL_INFO.country_code), mtime, str(cfg_path))
+    return n or grid_cells
+
+
+def _cost_plan(cfg, pixels: int | None = None, cfg_path: str | None = None) -> dict:
+    """The run's estimate against MAX_RUN_SECONDS, and cheaper designs that fit."""
+    sp, mgmt = cfg.SPATIAL_INFO, cfg.MANAGEMENT
+    windows = max(1, int(mgmt.n_planting_windows or 1))
+    step = int(mgmt.planting_window_days or 7)
+    rates = len(getattr(mgmt, "n_rates", None) or []) or 1
+    batched = _is_points(sp.weather_path)
+    cells = _area_cells(cfg, cfg_path)
+    try:
+        first, last, _ = _cube_span(str(sp.weather_path))
+        seasons = max(1, len(_fitting_seasons(mgmt.planting_date, windows, step,
+                                              str(cfg.CROP.name), first, last)))
+    except Exception:  # noqa: BLE001
+        seasons = 1
+    n = min(cells, pixels) if pixels else cells
+
+    def cost(nc=n, w=windows, yrs=seasons):
+        # Pre-built cubes run unbatched, one rate after another.
+        return _run_cost(nc, mgmt.planting_date, w, step, yrs, rates, batched)
+
+    est = cost()
+    out = {"seconds": est["seconds"], "jobs": est["jobs"], "dssat_runs": est["dssat_runs"],
+           "cells": n, "cells_total": cells, "windows": windows, "seasons": seasons, "rates": rates,
+           "limit": MAX_RUN_SECONDS, "ok": est["seconds"] <= MAX_RUN_SECONDS, "options": []}
+    if out["ok"]:
+        return out
+    if windows > 1:
+        w = max((k for k in range(1, windows) if cost(w=k)["seconds"] <= MAX_RUN_SECONDS),
+                default=None)
+        if w:
+            out["options"].append({"design": f"{w} sowing dates instead of {windows}",
+                                   "n_planting_windows": w,
+                                   "seconds": cost(w=w)["seconds"]})
+    if seasons > 1 and cost(yrs=1)["seconds"] <= MAX_RUN_SECONDS:
+        out["options"].append({"design": "one season (the most recent) instead of "
+                                         f"{seasons}", "seasons": 1,
+                               "seconds": cost(yrs=1)["seconds"]})
+    per_cell = est["seconds"] / max(n, 1)
+    k = int(MAX_RUN_SECONDS / per_cell) if per_cell > 0 else 0
+    if 0 < k < n:
+        out["options"].append({"design": f"a sample of {k} of the {cells} cells, spread evenly "
+                                         "over the area", "max_pixels": k,
+                               "seconds": cost(nc=k)["seconds"]})
+    return out
+
+
+def _cost_text(cost: dict) -> str:
+    """The time check in words for the plan."""
+    t = _fmt_s(cost["seconds"])
+    head = (f"{cost['jobs']:,} simulations ({cost['cells']} cells x {cost['windows']} sowing "
+            f"date(s) x {cost['seasons']} season(s)"
+            + (f" x {cost['rates']} nitrogen rates" if cost["rates"] > 1 else "") + ")")
+    if cost["ok"]:
+        return f"TIME CHECK: OK, about {t} — {head}."
+    def _how(o):
+        if "max_pixels" in o:
+            return f"run_simulation with max_pixels={o['max_pixels']}"
+        if "n_planting_windows" in o:
+            return f"generate_config with n_planting_windows={o['n_planting_windows']}"
+        return "acquire_region for one season"
+
+    opts = "; ".join(f"{o['design']} (about {_fmt_s(o['seconds'])}; to run it: {_how(o)})"
+                     for o in cost["options"])
+    return (f"TIME CHECK: TOO LONG — about {t} for {head}, over this page's limit of "
+            f"{_fmt_s(cost['limit'])}, so it will not run as planned. Cheaper designs: "
+            + (opts or "a smaller area or fewer sowing dates") + ". In the plan, state the "
+            "estimate and these options in one line and ask which one to run. This check "
+            "is about the config as written: a sample is chosen at run time, so after the "
+            "user picks the sample, call run_simulation with that max_pixels — do not "
+            "generate the config again.")
+
+
 def _config_fit_note(args: dict, payload) -> str:
     """The season check, appended to generate_config's answer, so the plan
     written next can say whether the dates fit and propose ones that do."""
@@ -2057,7 +2229,153 @@ def _config_fit_note(args: dict, payload) -> str:
     if not path or not pathlib.Path(str(path)).is_file():
         return ""
     fit = _season_fit(str(path))
-    return f"\n\n{_season_fit_text(fit)}" if fit else ""
+    note = f"\n\n{_season_fit_text(fit)}" if fit else ""
+    try:
+        from ag_cube_cm.config.loader import load_config
+        note += "\n\n" + _cost_text(_cost_plan(load_config(str(path)), cfg_path=str(path)))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("time check skipped for %s: %s", path, exc)
+    return note
+
+
+def _area_mask(cfg, ds) -> "xr.DataArray | None":
+    """Cells of a pre-built cube result inside the area: ag-cube-cm's own
+    boundary clip (SpatialCM._apply_roi) of the weather cube. The cubes are
+    rectangles; the cells around the district are fill, not part of it."""
+    import xarray as xr
+    from ag_cube_cm.spatial.spatial_cm import SpatialCM
+    try:
+        with SpatialCM(cfg) as cm:
+            w, s_ = cm._open_cubes()
+            w, _ = cm._apply_roi(w, s_, None, None)
+            var = next(v for v in _WEATHER_VARS if v in w)
+            tdim = "time" if "time" in w[var].dims else "date"
+            has = np.isfinite(w[var].isel({tdim: slice(0, 31)})).any(tdim).load()
+        res = float(abs(ds["x"].values[1] - ds["x"].values[0])) if ds.sizes["x"] > 1 else 0.05
+        has = has.astype(float).reindex(y=ds["y"].values, x=ds["x"].values,
+                                        method="nearest", tolerance=res / 2)
+        return xr.DataArray(has.fillna(0).values > 0, dims=("y", "x"),
+                            coords={"y": ds["y"].values, "x": ds["x"].values})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("area mask: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+def _quality_gate_nc(path: str, crop: str = "", cfg=None) -> dict | None:
+    """The skill's quality gate on a result file, over the area's cells only.
+
+    An on_demand NetCDF also holds fill cells around the boundary (no
+    inside_fraction, flag 2); counting them made Palmira look 76 % ok when all
+    its cells ran. A pre-built cube result has no inside_fraction: the area is
+    ag-cube-cm's boundary clip of the weather cube (_area_mask)."""
+    import xarray as xr
+    try:
+        with xr.open_dataset(path) as ds:
+            flag, hwam = ds["flag"], ds["HWAM"]
+            inside = None
+            if "inside_fraction" in ds:
+                inside = ds["inside_fraction"] > 0
+            elif cfg is not None and not _is_points(cfg.SPATIAL_INFO.weather_path):
+                inside = _area_mask(cfg, ds)
+            if inside is not None:
+                flag, hwam = flag.where(inside), hwam.where(inside)
+            f = flag.values
+            n = int(np.isfinite(f).sum())
+            n_ok, n_failed = int((f == 0).sum()), int((f == 1).sum())
+            vals = hwam.where(flag == 0).values
+            mean = float(np.nanmean(vals)) if n_ok and np.isfinite(vals).any() else 0.0
+    except Exception as exc:  # noqa: BLE001
+        log.warning("quality gate skipped for %s: %s", path, exc)
+        return None
+    legume = str(crop).lower() in ("bean", "soybean", "peanut", "cowpea", "chickpea")
+    min_mean = 150.0 if legume else 200.0
+    ok_frac, fail_frac = (n_ok / n if n else 0.0), n_failed / max(n_ok + n_failed, 1)
+    checks = {"ok_fraction": {"value": round(ok_frac, 4), "min": 0.2, "passed": ok_frac >= 0.2},
+              "fail_fraction": {"value": round(fail_frac, 4), "max": 0.5,
+                                "passed": fail_frac <= 0.5},
+              "mean_yield": {"value": round(mean, 1), "min": min_mean, "passed": mean >= min_mean}}
+    return {"scope": "cells inside the area", "n_jobs": n, "n_ok": n_ok,
+            "n_failed": n_failed, "n_no_data": n - n_ok - n_failed, "checks": checks,
+            "passed": all(c["passed"] for c in checks.values())}
+
+
+def _split_rates(path: str, rates: list) -> list[tuple[float, str]]:
+    """One file per nitrogen rate from a run with an n_rate dimension, so the
+    map, the tiles, the CSV and the nitrogen chart read each rate as before."""
+    import xarray as xr
+    src = pathlib.Path(path)
+    out = []
+    with xr.open_dataset(src) as ds:
+        ds = ds.load()
+    if "n_rate" not in ds.dims:
+        return [(None, str(src))]
+    for i, r in enumerate(np.atleast_1d(ds["n_rate"].values)):
+        part = ds.isel(n_rate=i).drop_vars(
+            [v for v in ("n_rate", "n_rate_rank_weighted") if v in ds.variables])
+        part.attrs["n_kg_ha"] = float(r)
+        dst = src.with_name(f"{src.stem}_n{float(r):g}{src.suffix}")
+        part.to_netcdf(dst)
+        out.append((float(r), str(dst)))
+    return out
+
+
+def _register_run(sess: Session, cfg, windows: int, summary: dict, out: str,
+                  rate: float | None) -> dict:
+    """Coverage, the page's own statistics and the session record of one file."""
+    sp = cfg.SPATIAL_INFO
+    summary = dict(summary, output_path=out)
+    # Record whether the weather covered each season, before any figure is
+    # drawn from the file: a season is left out for missing weather only, and
+    # all-zero yields with complete weather are a failure.
+    try:
+        coverage = _season_coverage(
+            str(sp.weather_path), cfg.MANAGEMENT.planting_date, windows,
+            int(cfg.MANAGEMENT.planting_window_days), str(cfg.CROP.name),
+            summary.get("years") or [cfg.MANAGEMENT.planting_date.year])
+        _tag_result(pathlib.Path(out), {"weather_coverage": coverage})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("weather coverage for %s: %s", out, exc)
+    # ag-cube-cm's own summary averages every season it ran, zeros included;
+    # report the numbers every other part of the page uses.
+    try:
+        st = _window_stats_read(str(out))
+        ws = st["windows"]
+        if ws:
+            mean = int(f"{float(np.mean([w['mean_kg_ha'] for w in ws])):.0f}")
+            for k in ("mean_yield", "mean_hwam_kg_ha", "mean_hwam"):
+                summary[k] = mean
+            summary["pixels_simulated"] = max(w["pixels"] for w in ws)
+            summary["pixels_no_yield"] = max(w["pixels_no_yield"] for w in ws)
+        summary["years"] = st.get("seasons") or summary.get("years")
+        summary["n_years"] = st.get("n_seasons", summary.get("n_years"))
+        for k in ("seasons_left_out", "crop_failure_seasons", "note"):
+            if st.get(k):
+                summary[k] = st[k]
+        # Job counts (pixel x window x season), phantom seasons included; a
+        # pixel count is what the page and the CSV show.
+        for k in ("pixels_ok", "pixels_failed", "pixels_skipped"):
+            summary.pop(k, None)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not recompute the summary of %s: %s", out, exc)
+    meta = _run_metadata(cfg, summary)
+    if rate is not None:
+        meta["n_kg_ha"] = float(rate)
+    try:
+        _tag_result(pathlib.Path(out), meta)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not tag %s: %s", out, exc)
+    rec = {"file": str(out), "created": time.time(), **meta}
+    rec["label"] = _run_label(rec)
+    # The gate over the area's cells, kept with the run for read_yield.
+    rec["quality_gate"] = (summary.get("district") or {}).get("quality_gate") \
+        or _quality_gate_nc(str(out), str(cfg.CROP.name), cfg)
+    sess.add_run(rec)
+    summary.pop("district", None)
+    summary["run"] = rec["label"]
+    summary["quality_gate"] = rec["quality_gate"]
+    if rate is not None:
+        summary["n_kg_ha"] = float(rate)
+    return summary
 
 
 async def _local_run_simulation(sess: Session, config_path: str, max_pixels=None, **_):
@@ -2087,97 +2405,73 @@ async def _local_run_simulation(sess: Session, config_path: str, max_pixels=None
             return {"error": f"the weather cube {sp.weather_path} has no "
                              f"{', '.join(missing)}; DSSAT would report zero yield "
                              "everywhere. Acquire the region again."}
-        # Enforce the job budget here rather than trust the prompt: a department
-        # at three seasons and seven windows is 14,000 jobs and forty minutes on
-        # this machine, and the model will happily omit max_pixels.
+        # Enforce the time limit here rather than trust the prompt: ag-cube-cm's
+        # cost estimate at NCORES cores. Above it nothing runs, and the agent
+        # offers the cheaper designs the check lists.
         windows = max(1, int(cfg.MANAGEMENT.n_planting_windows or 1))
-        years, cells = _cube_extent(sp.weather_path)
-        # The seasons that will run, not every calendar year the weather
-        # touches (a Dec–Jan download touches three years for one season).
-        try:
-            first, last, _ = _cube_span(str(sp.weather_path))
-            years = max(1, len(_fitting_seasons(
-                cfg.MANAGEMENT.planting_date, windows,
-                cfg.MANAGEMENT.planting_window_days, str(cfg.CROP.name), first, last)))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("season count for the job budget: %s", exc)
-        cap = max(1, MAX_SIMULATIONS // (windows * years))
         pixels = int(max_pixels) if max_pixels else None
-        note = None
-        if cells and cap >= cells and (pixels is None or pixels >= cells):
-            pixels = None                     # the whole grid fits; no sampling
-        elif pixels is None or pixels > cap:
-            pixels = cap
-            note = (f"max_pixels set to {cap}: {windows} window(s) x {years} "
-                    f"season(s) at {MAX_SIMULATIONS} jobs. The pixels are spread "
-                    "over the region as a sample; say so when reporting.")
-            log.info("run_simulation: capping pixels at %d (%d windows x %d years)",
-                     cap, windows, years)
+        cost = _cost_plan(cfg, pixels, cfg_path=str(config_path))
+        if not cost["ok"]:
+            log.info("run_simulation refused: %s", _cost_text(cost))
+            return {"error": "NOT RUN: " + _cost_text(cost), "time_check": cost}
+        if pixels is not None and pixels >= cost["cells_total"]:
+            pixels = None                     # the sample is the whole area
         # SpatialCM already runs one job per season; left unset, DSSAT counts
         # NYERS from the weather it is handed and averages extra seasons into
         # what is reported as one year's yield.
         if getattr(cfg.GENERAL_INFO, "number_years", None) is None:
             cfg.GENERAL_INFO.number_years = 1
+        rates = [float(r) for r in (getattr(cfg.MANAGEMENT, "n_rates", None) or [])]
+        gate = None
         if _is_points(sp.weather_path):
             # on_demand: the area's cells, read from the stores, one batched
-            # DSSAT run per cell; TAV/AMP from the full record (ag-cube-cm's
-            # on_demand default). Writes the NetCDF and a per-cell CSV only.
+            # DSSAT run per cell, TAV/AMP from the full record; N rates are
+            # treatments of the same run (ag-cube-cm n_rates).
             if hasattr(cfg.GENERAL_INFO, "tav_amp_from"):
                 cfg.GENERAL_INFO.tav_amp_from = "record"
             inputs = _points_inputs(str(sp.weather_path))
             with SpatialCM(cfg) as cm:
                 summary = cm.run_points(inputs, max_pixels=pixels).summary()
+            gate = (summary.get("district") or {}).get("quality_gate")
+            out = summary.get("output_path")
+            outs = (_split_rates(out, rates) if rates and out
+                    else [(None, out)])
+        elif rates:
+            # Pre-built cubes: ag-cube-cm's cube path has no N factor, so the
+            # rates run one after another inside this one call.
+            from ag_cube_cm.spatial.spatial_cm import schedule_for_rate
+            base_out = pathlib.Path(str(sp.output_path))
+            outs, summary = [], {}
+            for r in rates:
+                out_r = base_out.with_name(f"{base_out.stem}_n{r:g}{base_out.suffix}")
+                cfg_r = cfg.model_copy(update={
+                    "MANAGEMENT": cfg.MANAGEMENT.model_copy(update={
+                        "fertilizer_schedule": schedule_for_rate(
+                            cfg.MANAGEMENT.fertilizer_schedule, r),
+                        "n_rates": None}),
+                    "SPATIAL_INFO": sp.model_copy(update={"output_path": str(out_r)})})
+                with SpatialCM(cfg_r) as cm:
+                    summary = cm.run(max_pixels=pixels).summary()
+                outs.append((r, str(out_r)))
         else:
             with SpatialCM(cfg) as cm:
                 summary = cm.run(max_pixels=pixels).summary()
-        if note:
-            summary["note"] = note
-        out = summary.get("output_path")
-        coverage = None
-        if out and pathlib.Path(out).is_file():
-            # Record whether the weather covered each season, before any figure
-            # is drawn from the file: a season is left out for missing weather
-            # only, and all-zero yields with complete weather are a failure.
-            try:
-                coverage = _season_coverage(
-                    str(sp.weather_path), cfg.MANAGEMENT.planting_date, windows,
-                    int(cfg.MANAGEMENT.planting_window_days), str(cfg.CROP.name),
-                    summary.get("years") or [cfg.MANAGEMENT.planting_date.year])
-                _tag_result(pathlib.Path(out), {"weather_coverage": coverage})
-            except Exception as exc:  # noqa: BLE001
-                log.warning("weather coverage for %s: %s", out, exc)
-            # ag-cube-cm's own summary averages every season it ran, zeros
-            # included; report the numbers every other part of the page uses.
-            try:
-                st = _window_stats_read(str(out))
-                ws = st["windows"]
-                if ws:
-                    mean = int(f"{float(np.mean([w['mean_kg_ha'] for w in ws])):.0f}")
-                    for k in ("mean_yield", "mean_hwam_kg_ha", "mean_hwam"):
-                        summary[k] = mean
-                    summary["pixels_simulated"] = max(w["pixels"] for w in ws)
-                    summary["pixels_no_yield"] = max(w["pixels_no_yield"] for w in ws)
-                summary["years"] = st.get("seasons") or summary.get("years")
-                summary["n_years"] = st.get("n_seasons", summary.get("n_years"))
-                for k in ("seasons_left_out", "crop_failure_seasons", "note"):
-                    if st.get(k):
-                        summary[k] = st[k]
-                # Job counts (pixel x window x season), phantom seasons included;
-                # a pixel count is what the page and the CSV show.
-                for k in ("pixels_ok", "pixels_failed", "pixels_skipped"):
-                    summary.pop(k, None)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("could not recompute the summary of %s: %s", out, exc)
-            meta = _run_metadata(cfg, summary)
-            try:
-                _tag_result(pathlib.Path(out), meta)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("could not tag %s: %s", out, exc)
-            rec = {"file": str(out), "created": time.time(), **meta}
-            rec["label"] = _run_label(rec)
-            sess.add_run(rec)
-            summary["run"] = rec["label"]
-        return summary
+            outs = [(None, summary.get("output_path"))]
+        if pixels:
+            summary["note"] = (f"{pixels} of {cost['cells_total']} cells, spread evenly over "
+                               "the area as a sample; say so when reporting.")
+        runs = [_register_run(sess, cfg, windows, summary, out, rate)
+                for rate, out in outs if out and pathlib.Path(out).is_file()]
+        if not runs:
+            return summary
+        result = runs[0] if len(runs) == 1 else {
+            "runs": runs, "years": runs[0].get("years"),
+            "note": ("one run with the nitrogen rates as treatments; one result file "
+                     "per rate. Call read_yield (no path) to compare them.")}
+        result["quality_gate"] = gate if len(runs) > 1 and gate else runs[0]["quality_gate"]
+        result["time_check"] = {"estimate_s": round(cost["seconds"]), "jobs": cost["jobs"],
+                                "limit_s": cost["limit"]}
+        return result
     # Never run a sowing date the cube cannot carry to maturity.
     if pathlib.Path(str(config_path)).is_file():
         fit = await asyncio.to_thread(_season_fit, str(config_path))
@@ -2222,7 +2516,6 @@ def _season_coverage(weather_path: str, base_pdate, n_windows: int, step_days: i
     each result, so the page leaves a season out for missing weather, never for
     its yields."""
     import xarray as xr
-    from ag_cube_cm.spatial.spatial_cm import _shift_year
     opener = xr.open_zarr if str(weather_path).rstrip("/\\").endswith(".zarr") else xr.open_dataset
     days = _maturity_days(crop)
     if _is_points(weather_path):
@@ -2243,9 +2536,10 @@ def _season_coverage(weather_path: str, base_pdate, n_windows: int, step_days: i
         have = set(t[ok].normalize()) if ok is not None else set()
     out = {}
     for yr in years:
-        first = pd.Timestamp(_shift_year(base_pdate, int(yr)))
-        last = pd.Timestamp(_shift_year(base_pdate + dt.timedelta(days=step_days * (n_windows - 1)),
-                                        int(yr))) + pd.Timedelta(days, unit="D")
+        first = pd.Timestamp(_window_date(base_pdate, base_pdate, int(yr)))
+        last = pd.Timestamp(_window_date(
+            base_pdate + dt.timedelta(days=step_days * (n_windows - 1)), base_pdate, int(yr))
+        ) + pd.Timedelta(days, unit="D")
         need = pd.date_range(first, last, freq="D")
         missing = int(sum(1 for d in need if d not in have))
         out[str(int(yr))] = {"from": first.strftime("%Y-%m-%d"), "to": last.strftime("%Y-%m-%d"),
@@ -2420,6 +2714,9 @@ async def _local_read_yield(sess: Session, path: str | None = None, **_):
                     st["best_window"] = next((w for w in st["windows"]
                                               if w["window"] == st["best_window"]["window"]),
                                              st["best_window"])
+                rec = next((r for r in sess.runs() if r.get("file") == f), {})
+                st["quality_gate"] = rec.get("quality_gate") or _quality_gate_nc(
+                    f, str(st.get("crop", "")))
                 out.append(st)
             except Exception as exc:  # noqa: BLE001
                 out.append({"file": pathlib.Path(f).name,
@@ -3197,8 +3494,8 @@ def _fallback_plan(sess: Session, message: str) -> str:
                 data = f"{PREBAKED_LABEL} (instant)"
         except Exception:  # noqa: BLE001
             pass
-    n_txt = (", ".join(f"{r:g}" for r in rates) + " kg N ha⁻¹" + (" (one run per rate)"
-             if len(rates) > 1 else "")) if rates else "none (rainfed, no fertiliser)"
+    n_txt = (", ".join(f"{r:g}" for r in rates) + " kg N ha⁻¹" + (" (one run, the rates "
+             "as treatments)" if len(rates) > 1 else "")) if rates else "none (rainfed, no fertiliser)"
     start = sow or "a start date at the beginning of the main rainy season (my guess)"
     sow_txt = (f"{n_win} dates, {gap} days apart, from {start}" if n_win > 1 and gap
                else start)
@@ -4426,8 +4723,10 @@ def _artifacts(sess: Session) -> list[str]:
             log.warning("no CSV for %s: %s", r.get("file"), exc)
     out = []
     for p in sorted(sess.dir.rglob("*"), key=lambda q: q.stat().st_mtime, reverse=True):
+        # The raw per-job records (_records.csv/.json) are ag-cube-cm's crash
+        # insurance and duplicate the yield CSV; they stay out of the list.
         if p.is_file() and p.suffix in (".nc", ".png", ".csv", ".yaml", ".zip") \
-                and "dssat" not in p.parts:
+                and "dssat" not in p.parts and not p.stem.endswith("_records"):
             out.append(str(p))
     return out[:16]
 

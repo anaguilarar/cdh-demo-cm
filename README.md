@@ -73,7 +73,7 @@ Optional, all with working defaults:
 | `CDH_SKILL` | `spatial-crop-modeler` | Skills loaded into the system prompt. `climate-data-download` and `soil-data-download` can be added, at roughly three times the tokens per request |
 | `CDH_SKILL_URL` | raw `main` | Pin the first skill to a tag or SHA for a stable demo |
 | `CDH_MAX_STEPS` | `30` | Tool-call ceiling per message |
-| `CDH_MAX_SIMULATIONS` | `1200` | Job budget quoted to the agent (pixels × windows × seasons) |
+| `CDH_MAX_RUN_SECONDS` | 60 % of `CDH_TOOL_TIMEOUT` (180) | Longest simulation a request may start, from ag-cube-cm's cost estimate at `CDH_NCORES`; above it the plan offers fewer sowing dates, one season or a sample of the area. The 40 % margin covers the estimate's ±30 % |
 | `CDH_NCORES` | `2` | Matches CPU Basic |
 | `CDH_SESSION_TTL` | `21600` | Seconds before an idle session's files are removed |
 | `CDH_CUBES_REVISION` | pinned commit | Commit of `aaguilar90/cdh-demo-cubes` to download the pre-built cubes from |
